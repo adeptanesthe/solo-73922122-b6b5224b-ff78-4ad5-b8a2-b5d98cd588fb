@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from . import matching
+from . import matching, pledges
 from .db import connect
 
 VERSION_1 = 1
@@ -541,3 +541,258 @@ def list_donors(conn) -> list[dict[str, Any]]:
             "SELECT id, name, created_at FROM donors ORDER BY id"
         ).fetchall()
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Joint donations: pledges and settlements
+# --------------------------------------------------------------------------- #
+
+
+def _first_publication_exists(conn) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM publications WHERE version = ?", (VERSION_1,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _require_project(conn, project_id: int):
+    project = conn.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    if project is None:
+        raise DomainError(
+            "project_not_found", f"project {project_id} does not exist", 404
+        )
+    return project
+
+
+def create_pledge(
+    conn, project_id: int, donor_id: int, amount: int, min_others: int
+) -> dict[str, Any]:
+    """Register one open pledge of a donor for a project.
+
+    Allowed only before the first publication. Each donor may hold at most one
+    still-open pledge per project; a fulfilled pledge does not block a new one.
+    """
+    if amount <= 0:
+        raise DomainError("invalid_amount", "amount must be a positive integer", 422)
+    if min_others < 0:
+        raise DomainError(
+            "invalid_min_others", "min_others must be a non-negative integer", 422
+        )
+    with write_txn(conn):
+        _require_project(conn, project_id)
+        if conn.execute("SELECT 1 FROM donors WHERE id = ?", (donor_id,)).fetchone() is None:
+            raise DomainError("donor_not_found", f"donor {donor_id} does not exist", 404)
+        if _first_publication_exists(conn):
+            raise DomainError(
+                "first_publication_locked",
+                "pledges can only be registered before the first publication",
+            )
+        existing = conn.execute(
+            "SELECT id FROM pledges WHERE project_id = ? AND donor_id = ? "
+            "AND status = 'open'",
+            (project_id, donor_id),
+        ).fetchone()
+        if existing is not None:
+            raise DomainError(
+                "pledge_already_open",
+                f"donor {donor_id} already has an open pledge for project {project_id}",
+            )
+        created = now_iso()
+        cur = conn.execute(
+            "INSERT INTO pledges(project_id, donor_id, amount, min_others, status, "
+            "created_at) VALUES (?, ?, ?, ?, 'open', ?)",
+            (project_id, donor_id, str(amount), min_others, created),
+        )
+        pledge_id = cur.lastrowid
+        row = conn.execute("SELECT * FROM pledges WHERE id = ?", (pledge_id,)).fetchone()
+    return _pledge_body(row)
+
+
+def _pledge_body(row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "project_id": row["project_id"],
+        "donor_id": row["donor_id"],
+        "amount": _i(row["amount"]),
+        "min_others": row["min_others"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "fulfilled_at": row["fulfilled_at"],
+    }
+
+
+def list_pledges(conn, project_id: int) -> list[dict[str, Any]]:
+    _require_project(conn, project_id)
+    rows = conn.execute(
+        "SELECT * FROM pledges WHERE project_id = ? ORDER BY id", (project_id,)
+    ).fetchall()
+    return [_pledge_body(row) for row in rows]
+
+
+def _active_donor_ids(conn, project_id: int) -> set[int]:
+    return {
+        row["donor_id"]
+        for row in conn.execute(
+            "SELECT DISTINCT donor_id FROM donations "
+            "WHERE project_id = ? AND revoked_at IS NULL",
+            (project_id,),
+        ).fetchall()
+    }
+
+
+def settle(conn, project_id: int, settlement_id: str) -> tuple[dict[str, Any], bool]:
+    """Honour the maximal feasible pledge set for one project under one order id.
+
+    The whole computation and its writes run inside a single immediate
+    transaction, so concurrent donations, revocations or publications see a
+    consistent snapshot taken at settlement time. Re-sending a completed
+    settlement id for the same project replays the stored roster untouched.
+    """
+    settlement_id = settlement_id.strip()
+    if not settlement_id:
+        raise DomainError("invalid_settlement_id", "settlement id must not be blank", 422)
+
+    with write_txn(conn):
+        _require_project(conn, project_id)
+
+        existing = conn.execute(
+            "SELECT * FROM settlements WHERE id = ?", (settlement_id,)
+        ).fetchone()
+        if existing is not None:
+            if existing["project_id"] != project_id:
+                raise DomainError(
+                    "settlement_id_in_use",
+                    f"settlement {settlement_id} already belongs to another project",
+                )
+            return _settlement_body(conn, existing), True
+
+        if _first_publication_exists(conn):
+            raise DomainError(
+                "first_publication_locked",
+                "the first publication is out; the whole settlement is refused",
+            )
+
+        open_rows = conn.execute(
+            "SELECT * FROM pledges WHERE project_id = ? AND status = 'open' ORDER BY id",
+            (project_id,),
+        ).fetchall()
+        active_donors = _active_donor_ids(conn, project_id)
+        chosen_ids = pledges.select_pledges(
+            [
+                {
+                    "id": row["id"],
+                    "donor_id": row["donor_id"],
+                    "min_others": row["min_others"],
+                }
+                for row in open_rows
+            ],
+            active_donors,
+        )
+        chosen = {row["id"]: row for row in open_rows if row["id"] in chosen_ids}
+
+        created = now_iso()
+        status = "settled" if chosen else "empty"
+        # The pool is the identity-de-duplicated union of active donors and
+        # open pledgers, exactly as seen by the selection algorithm.
+        pool = set(active_donors)
+        pool.update(row["donor_id"] for row in open_rows)
+        conn.execute(
+            "INSERT INTO settlements(id, project_id, status, pool_size, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (settlement_id, project_id, status, len(pool), created),
+        )
+
+        for pid in chosen_ids:
+            pledge = chosen[pid]
+            donation_cur = conn.execute(
+                "INSERT INTO donations(donor_id, project_id, amount, pledge_id, "
+                "settlement_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    pledge["donor_id"],
+                    project_id,
+                    pledge["amount"],
+                    pid,
+                    settlement_id,
+                    created,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO settlement_items(settlement_id, pledge_id, donation_id) "
+                "VALUES (?, ?, ?)",
+                (settlement_id, pid, donation_cur.lastrowid),
+            )
+            conn.execute(
+                "UPDATE pledges SET status = 'fulfilled', fulfilled_at = ? WHERE id = ?",
+                (created, pid),
+            )
+
+        for row in open_rows:
+            if row["id"] not in chosen:
+                conn.execute(
+                    "INSERT INTO settlement_pending(settlement_id, pledge_id) "
+                    "VALUES (?, ?)",
+                    (settlement_id, row["id"]),
+                )
+
+        stored = conn.execute(
+            "SELECT * FROM settlements WHERE id = ?", (settlement_id,)
+        ).fetchone()
+        body = _settlement_body(conn, stored)
+    return body, False
+
+
+def _settlement_body(conn, row) -> dict[str, Any]:
+    items = conn.execute(
+        "SELECT si.pledge_id, si.donation_id, p.donor_id, p.amount, p.min_others "
+        "FROM settlement_items si JOIN pledges p ON p.id = si.pledge_id "
+        "WHERE si.settlement_id = ? ORDER BY si.pledge_id",
+        (row["id"],),
+    ).fetchall()
+    # Pending pledges are a persisted snapshot taken at settlement time, so
+    # replaying an old order returns its exact roster even after those pledges
+    # were fulfilled by later settlements.
+    pending_rows = conn.execute(
+        "SELECT p.* FROM settlement_pending sp "
+        "JOIN pledges p ON p.id = sp.pledge_id "
+        "WHERE sp.settlement_id = ? ORDER BY sp.pledge_id",
+        (row["id"],),
+    ).fetchall()
+    return {
+        "settlement_id": row["id"],
+        "project_id": row["project_id"],
+        "status": row["status"],
+        "pool_size": row["pool_size"],
+        "created_at": row["created_at"],
+        "fulfilled": [
+            {
+                "pledge_id": item["pledge_id"],
+                "donor_id": item["donor_id"],
+                "amount": _i(item["amount"]),
+                "min_others": item["min_others"],
+                "donation_id": item["donation_id"],
+            }
+            for item in items
+        ],
+        "pending": [
+            {
+                "pledge_id": pledge["id"],
+                "donor_id": pledge["donor_id"],
+                "amount": _i(pledge["amount"]),
+                "min_others": pledge["min_others"],
+            }
+            for pledge in pending_rows
+        ],
+    }
+
+
+def list_settlements(conn, project_id: int) -> list[dict[str, Any]]:
+    _require_project(conn, project_id)
+    rows = conn.execute(
+        "SELECT * FROM settlements WHERE project_id = ? ORDER BY created_at, id",
+        (project_id,),
+    ).fetchall()
+    return [_settlement_body(conn, row) for row in rows]

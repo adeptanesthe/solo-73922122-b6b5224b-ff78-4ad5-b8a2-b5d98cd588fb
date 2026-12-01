@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS donations (
     project_id INTEGER NOT NULL REFERENCES projects(id),
     amount     TEXT NOT NULL,
     revoked_at TEXT,
+    pledge_id     INTEGER REFERENCES pledges(id),
+    settlement_id TEXT REFERENCES settlements(id),
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_donations_project
@@ -67,7 +69,57 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at TEXT NOT NULL,
     UNIQUE (project_id, version)
 );
+
+CREATE TABLE IF NOT EXISTS pledges (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    donor_id   INTEGER NOT NULL REFERENCES donors(id),
+    amount     TEXT NOT NULL,
+    min_others INTEGER NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('open', 'fulfilled')),
+    created_at TEXT NOT NULL,
+    fulfilled_at TEXT
+);
+-- At most one still-open pledge per donor per project. Fulfilled pledges are
+-- kept for audit and do not block a new pledge.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pledges_open_per_donor
+    ON pledges(project_id, donor_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_pledges_project
+    ON pledges(project_id, status);
+
+CREATE TABLE IF NOT EXISTS settlements (
+    id           TEXT PRIMARY KEY,
+    project_id   INTEGER NOT NULL REFERENCES projects(id),
+    status       TEXT NOT NULL CHECK (status IN ('settled', 'empty')),
+    pool_size    INTEGER NOT NULL,
+    created_at   TEXT NOT NULL,
+    UNIQUE (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS settlement_items (
+    settlement_id TEXT NOT NULL REFERENCES settlements(id),
+    pledge_id     INTEGER NOT NULL REFERENCES pledges(id),
+    donation_id   INTEGER NOT NULL REFERENCES donations(id),
+    PRIMARY KEY (settlement_id, pledge_id)
+);
+
+-- Pledges that were still open at settlement time but could not be honoured
+-- in that batch. Persisted as a snapshot so replaying an old order returns the
+-- exact original roster even after a later settlement fulfils those pledges.
+CREATE TABLE IF NOT EXISTS settlement_pending (
+    settlement_id TEXT NOT NULL REFERENCES settlements(id),
+    pledge_id     INTEGER NOT NULL REFERENCES pledges(id),
+    PRIMARY KEY (settlement_id, pledge_id)
+);
 """
+
+# Donations produced by honouring a pledge carry their provenance. These
+# columns are added separately so databases created by earlier versions keep
+# working (CREATE TABLE IF NOT EXISTS would not alter an existing table).
+MIGRATIONS = (
+    "ALTER TABLE donations ADD COLUMN pledge_id INTEGER REFERENCES pledges(id)",
+    "ALTER TABLE donations ADD COLUMN settlement_id TEXT REFERENCES settlements(id)",
+)
 
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -86,3 +138,11 @@ def init_db(db_path: str) -> None:
     with connect(db_path) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(donations)").fetchall()
+        }
+        for statement in MIGRATIONS:
+            column = statement.split("ADD COLUMN")[1].split()[0]
+            if column not in existing:
+                conn.execute(statement)

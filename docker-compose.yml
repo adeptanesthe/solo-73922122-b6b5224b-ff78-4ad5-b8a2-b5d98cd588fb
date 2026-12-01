@@ -30,5 +30,38 @@ services:
     command: ["python", "-m", "app.demo_client"]
     restart: "no"
 
+  # Isolated ledger + demo for the joint-donation (pledge/settlement) workflow.
+  # It uses its own volume so its extra donations never perturb the exact
+  # allocation numbers asserted by the original demo.
+  pledge-ledger:
+    build: .
+    image: dao-matching-ledger:local
+    environment:
+      MATCHING_DB: /data/pledge.sqlite3
+    volumes:
+      - pledge-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  pledge-demo:
+    build: .
+    image: dao-matching-ledger:local
+    depends_on:
+      pledge-ledger:
+        condition: service_healthy
+    environment:
+      DEMO_BASE: http://pledge-ledger:8000
+    command: ["python", "-m", "app.demo_pledges"]
+    restart: "no"
+
 volumes:
   ledger-data:
+  pledge-data:

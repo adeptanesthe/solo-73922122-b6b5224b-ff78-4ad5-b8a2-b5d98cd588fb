@@ -38,6 +38,16 @@ class ClaimBody(StrictModel):
     version: int = Field(gt=0)
 
 
+class PledgeBody(StrictModel):
+    donor_id: int = Field(gt=0)
+    amount: int = Field(gt=0)
+    min_others: int = Field(ge=0)
+
+
+class SettlementBody(StrictModel):
+    settlement_id: str = Field(min_length=1, max_length=100)
+
+
 def _conn():
     return connect(DB_PATH)
 
@@ -149,3 +159,33 @@ def claim(project_id: int, body: ClaimBody) -> JSONResponse:
 @app.get("/receipts/{receipt_id}")
 def receipt(receipt_id: str) -> dict[str, Any]:
     return _handle(lambda conn: service.get_receipt(conn, receipt_id))
+
+
+@app.post("/projects/{project_id}/pledges", status_code=201)
+def pledge(project_id: int, body: PledgeBody) -> dict[str, Any]:
+    return _handle(
+        lambda conn: service.create_pledge(
+            conn, project_id, body.donor_id, body.amount, body.min_others
+        )
+    )
+
+
+@app.get("/projects/{project_id}/pledges")
+def pledges_list(project_id: int) -> list[dict[str, Any]]:
+    return _handle(lambda conn: service.list_pledges(conn, project_id))
+
+
+@app.post("/projects/{project_id}/settlements")
+def settle(project_id: int, body: SettlementBody) -> JSONResponse:
+    settlement, replayed = _handle(
+        lambda conn: service.settle(conn, project_id, body.settlement_id)
+    )
+    return JSONResponse(
+        status_code=200 if replayed else 201,
+        content={**settlement, "replayed": replayed},
+    )
+
+
+@app.get("/projects/{project_id}/settlements")
+def settlements_list(project_id: int) -> list[dict[str, Any]]:
+    return _handle(lambda conn: service.list_settlements(conn, project_id))
